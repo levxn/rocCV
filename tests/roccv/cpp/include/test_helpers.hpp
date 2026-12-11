@@ -30,9 +30,13 @@ THE SOFTWARE.
 #include <core/image_format.hpp>
 #include <core/tensor.hpp>
 #include <cstdlib>
+#include <fstream>
 #include <iostream>
 #include <random>
 #include <span>
+#include <string>
+#include <unistd.h>
+#include <vector>
 
 #include "core/tensor_layout.hpp"
 
@@ -77,6 +81,111 @@ namespace tests {
     }
 
 /**
+ * @brief Functional-coverage side channel: records CPU-vs-GPU numeric fidelity stats (max-abs-diff,
+ * exact-match-%) computed by CompareVectors/CompareVectorsNear, tagged with the current TEST_CASE's
+ * stringified call. Purely additive - does not affect the throw-on-mismatch behavior those functions
+ * already have, so it cannot change any existing test's pass/fail outcome. Flushed once per process
+ * (one test binary = one process here) to <ROCCV_FUNCTIONAL_COVERAGE_DIR>/<binary_name>.jsonl, defaulting
+ * to /tmp so running a test binary standalone/unchanged still works. Declared `inline` throughout because
+ * this header is included both by every individual test_op_*.cpp translation unit AND by the shared
+ * roccv-test-helpers static library those binaries link against - ODR requires it.
+ */
+struct FunctionalCoverageRecord {
+    std::string case_label;
+    std::string compare_fn;
+    size_t element_count;
+    size_t exact_match_count;
+    double max_abs_diff;
+};
+
+inline std::string& CurrentFunctionalCoverageCaseLabel() {
+    static std::string label;
+    return label;
+}
+
+inline std::string GetFunctionalCoverageBinaryName() {
+    char buf[4096];
+    ssize_t len = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (len <= 0) {
+        return "unknown_binary";
+    }
+    buf[len] = '\0';
+    std::string path(buf);
+    size_t pos = path.find_last_of('/');
+    return pos == std::string::npos ? path : path.substr(pos + 1);
+}
+
+inline std::string EscapeFunctionalCoverageJsonString(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        if (c == '"' || c == '\\') {
+            out.push_back('\\');
+        }
+        if (c == '\n') {
+            out += "\\n";
+            continue;
+        }
+        out.push_back(c);
+    }
+    return out;
+}
+
+class FunctionalCoverageRecorder {
+public:
+    static FunctionalCoverageRecorder& Instance() {
+        // Intentionally leaked (never destructed). If this were a plain function-local
+        // static *value*, its automatically-registered destructor and our explicit
+        // std::atexit(&FlushOnExit) handler below would both be exit-time actions ordered
+        // LIFO by registration time: since the destructor is auto-registered immediately
+        // after the constructor body (which calls std::atexit first), the destructor would
+        // run *before* FlushOnExit, tearing down `records_` (freeing every string's heap
+        // buffer) right before Flush() tries to read it - producing corrupted output. Using
+        // a leaked pointer means there is no destructor to race with; only FlushOnExit ever
+        // touches `records_`, and it always runs exactly once, at normal process exit.
+        static FunctionalCoverageRecorder* instance = new FunctionalCoverageRecorder();
+        return *instance;
+    }
+
+    void AddRecord(FunctionalCoverageRecord rec) { records_.push_back(std::move(rec)); }
+
+private:
+    FunctionalCoverageRecorder() { std::atexit(&FunctionalCoverageRecorder::FlushOnExit); }
+
+    static void FlushOnExit() { Instance().Flush(); }
+
+    void Flush() {
+        if (records_.empty()) {
+            return;
+        }
+        const char* dirEnv = std::getenv("ROCCV_FUNCTIONAL_COVERAGE_DIR");
+        std::string dir = dirEnv ? dirEnv : "/tmp";
+        std::string binaryName = GetFunctionalCoverageBinaryName();
+        std::ofstream ofs(dir + "/" + binaryName + ".jsonl", std::ios::app);
+        if (!ofs) {
+            return;
+        }
+        for (const auto& r : records_) {
+            ofs << "{\"binary\":\"" << binaryName << "\""
+                << ",\"case\":\"" << EscapeFunctionalCoverageJsonString(r.case_label) << "\""
+                << ",\"compare_fn\":\"" << r.compare_fn << "\""
+                << ",\"elements\":" << r.element_count
+                << ",\"exact_match\":" << r.exact_match_count
+                << ",\"max_abs_diff\":" << r.max_abs_diff
+                << "}\n";
+        }
+    }
+
+    std::vector<FunctionalCoverageRecord> records_;
+};
+
+inline void RecordFunctionalCoverage(const char* compareFn, size_t elementCount, size_t exactMatchCount,
+                                      double maxAbsDiff) {
+    FunctionalCoverageRecorder::Instance().AddRecord(
+        {CurrentFunctionalCoverageCaseLabel(), compareFn, elementCount, exactMatchCount, maxAbsDiff});
+}
+
+/**
  * @brief A macro to be placed at the beginning of a collection of test cases. This will define the global status of all
  * proceeding TEST_CASE macros in order to keep track of the overall final result.
  *
@@ -99,6 +208,7 @@ namespace tests {
  */
 #define TEST_CASE(call)                                                                                             \
     {                                                                                                               \
+        roccv::tests::CurrentFunctionalCoverageCaseLabel() = #call;                                                 \
         try {                                                                                                       \
             call;                                                                                                   \
         } catch (const std::exception& e) {                                                                         \
@@ -360,6 +470,18 @@ void CompareVectors(const std::vector<T>& result, const std::vector<T>& ref) {
                                  ") does not match reference size (" + std::to_string(ref.size()) + ")");
     }
 
+    // --- functional coverage recording: does not affect the throw-on-mismatch loop below in any way ---
+    {
+        size_t exactMatches = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            if (result[i] == ref[i]) {
+                ++exactMatches;
+            }
+        }
+        RecordFunctionalCoverage("CompareVectors", ref.size(), exactMatches, 0.0);
+    }
+    // --- end functional coverage recording ---
+
     for (size_t i = 0; i < ref.size(); ++i) {
         if (result[i] != ref[i]) {
             // Additional handling in case the datatype of T is uint8_t. Must be casted to int, otherwise the character
@@ -396,6 +518,24 @@ void CompareVectorsNear(const std::vector<T>& result, const std::vector<T>& ref,
     // Clamp error threshold to at least 1 if the delta ends up being 0 after the RangeCast. This is to ensure that
     // integers which get rounded down to 0 still have some sort of proper error threshold to compare against.
     thresh = thresh == 0 ? 1 : thresh;
+
+    // --- functional coverage recording: does not affect the throw-on-mismatch loop below in any way ---
+    {
+        size_t exactMatches = 0;
+        double maxAbsDiff = 0.0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            T error = result[i] < ref[i] ? ref[i] - result[i] : result[i] - ref[i];
+            double errorD = static_cast<double>(error);
+            if (errorD > maxAbsDiff) {
+                maxAbsDiff = errorD;
+            }
+            if (error == 0) {
+                ++exactMatches;
+            }
+        }
+        RecordFunctionalCoverage("CompareVectorsNear", ref.size(), exactMatches, maxAbsDiff);
+    }
+    // --- end functional coverage recording ---
 
     for (size_t i = 0; i < ref.size(); ++i) {
         // Compute the absolute difference between reference and result vector values.
